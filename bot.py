@@ -1,6 +1,7 @@
 import asyncio
 from collections import OrderedDict
 import html
+import itertools
 import logging
 import os
 import random
@@ -30,7 +31,7 @@ except Exception:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN="9040061331:AAGJ6iXpokf8V6zRitb6AGZaP6z9LwuUMJU"
+BOT_TOKEN = "9160628552:AAF_KeWOTVEpKO_QahajiecckgV10_ZXATI"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
@@ -45,7 +46,7 @@ TARGET_MSG_PER_SEC = 28.0    # Near Telegram max (~30/s), auto-scales down on Fl
 MIN_MSG_PER_SEC = 14.0       # Lowest speed floor during heavy FloodWait
 MAX_CONCURRENT_SENDS = 30    # Global max parallel HTTP requests to Telegram
 NUM_BROADCAST_WORKERS = 3    # Parallel broadcasts so active users never wait behind long queues
-ALBUM_COLLECT_DELAY = 0.6    # Fast album collection window (seconds)
+ALBUM_COLLECT_DELAY = 0.35   # Instant album trigger (seconds)
 MAP_RETENTION_HOURS = 12     # Auto-clean old reply mappings from DB every 30 min
 MAX_RAM_MAPPINGS = 80000     # Bounded RAM reply cache (~10 MB max)
 
@@ -81,7 +82,6 @@ class RateLimiter:
                 if self.paused_until > now:
                     wait = self.paused_until - now
                 else:
-                    # Slowly recover speed back to max_rate after 2 min without FloodWait
                     if (
                         self.rate < self.max_rate
                         and (now - self.last_flood_at) >= 120.0
@@ -131,7 +131,9 @@ DIRTY_ACTIVITY = {}        # {user_id_str: [delta_count, last_active]}
 RECENT_BROADCASTS = OrderedDict()  # {b_id: (sender_id, {chat_id: first_msg_id}, [(chat_id, msg_id), ...])}
 RECENT_MSG_TO_BID = {}             # {(chat_id, msg_id): b_id}
 
-BROADCAST_QUEUE: asyncio.Queue = asyncio.Queue(maxsize=400)
+# Priority Queue: 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
+BROADCAST_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=400)
+QUEUE_SEQ = itertools.count()
 DB_MAP_QUEUE: asyncio.Queue = asyncio.Queue()
 
 ALBUMS = {}
@@ -659,15 +661,26 @@ async def enqueue_broadcast(
     reply_map: dict = None,
     token_cost: float = 1.0,
     admin_kwargs: dict = None,
+    priority: int = 1,   # 0 = Video/Photo/Album (Instant), 1 = Text, 2 = Admin Bulk
     **kwargs
 ):
-    await BROADCAST_QUEUE.put((sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs))
+    await BROADCAST_QUEUE.put((
+        priority,
+        next(QUEUE_SEQ),
+        sender_id_str,
+        func,
+        origin_msg_ids,
+        reply_map,
+        token_cost,
+        admin_kwargs,
+        kwargs
+    ))
 
 async def broadcast_worker(worker_id: int):
-    """Processes broadcasts in parallel while sharing the global adaptive RateLimiter."""
+    """Processes broadcasts in priority order while sharing the global adaptive RateLimiter."""
     logging.info(f"Turbo Broadcast Worker #{worker_id} Started.")
     while True:
-        sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
+        _, _, sender_id_str, func, origin_msg_ids, reply_map, token_cost, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
         try:
             await execute_broadcast(
                 sender_id_str=sender_id_str,
@@ -706,8 +719,8 @@ async def broadcast_album(
             public_media.append(InputMediaPhoto(media=item["file_id"], caption=pub_caption))
             admin_media.append(InputMediaPhoto(media=item["file_id"], caption=adm_caption))
         else:
-            public_media.append(InputMediaVideo(media=item["file_id"], caption=pub_caption))
-            admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption))
+            public_media.append(InputMediaVideo(media=item["file_id"], caption=pub_caption, supports_streaming=True))
+            admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption, supports_streaming=True))
 
     reply_map = await get_reply_map(sender_id_str, reply_to_msg_id) if reply_to_msg_id else {}
     await enqueue_broadcast(
@@ -717,6 +730,7 @@ async def broadcast_album(
         reply_map=reply_map,
         token_cost=float(len(public_media)),
         admin_kwargs={"media": admin_media},
+        priority=0,
         media=public_media
     )
 
@@ -855,6 +869,7 @@ async def admin_controls(message: Message):
         await enqueue_broadcast(
             ADMIN_ID, bot.send_message,
             origin_msg_ids=[message.message_id],
+            priority=2,
             text=f"📢 <b>ADMIN ANNOUNCEMENT</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(parts[1])}"
         )
         await message.reply("✅ Broadcast queued at turbo speed.")
@@ -870,7 +885,7 @@ async def admin_controls(message: Message):
                 pass
             return msg
 
-        await enqueue_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, text=parts[1])
+        await enqueue_broadcast(ADMIN_ID, send_and_pin, token_cost=2.0, priority=2, text=parts[1])
         await message.reply("✅ Pinning message queued across the Lobby.")
 
 # ================== MUTE / UNMUTE COMMANDS ==================
@@ -1242,11 +1257,12 @@ async def handle_media(message: Message):
             reply_map=reply_map,
             token_cost=1.0,
             admin_kwargs={"text": admin_text},
+            priority=1,
             text=public_text
         )
         return
 
-    # --- 2. PHOTO / VIDEO / ALBUM ---
+    # --- 2. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
     is_photo = message.photo is not None
     file_id = message.photo[-1].file_id if is_photo else message.video.file_id
     raw_caption = html.escape(message.caption or "")
@@ -1263,6 +1279,7 @@ async def handle_media(message: Message):
                 reply_map=reply_map,
                 token_cost=1.0,
                 admin_kwargs={"photo": file_id, "caption": adm_caption},
+                priority=0,
                 photo=file_id,
                 caption=pub_caption
             )
@@ -1273,9 +1290,11 @@ async def handle_media(message: Message):
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
                 token_cost=1.0,
-                admin_kwargs={"video": file_id, "caption": adm_caption},
+                admin_kwargs={"video": file_id, "caption": adm_caption, "supports_streaming": True},
+                priority=0,
                 video=file_id,
-                caption=pub_caption
+                caption=pub_caption,
+                supports_streaming=True
             )
     else:
         if group_id not in ALBUMS:
@@ -1298,7 +1317,7 @@ async def main():
         asyncio.create_task(maintenance_worker()),
     ]
     await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("🚀 Turbo Active-First Media Lobby Bot is LIVE on Railway!")
+    logging.info("🚀 Turbo Instant-Video Media Lobby Bot is LIVE on Railway!")
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
