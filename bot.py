@@ -31,7 +31,7 @@ except Exception:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # ================== CONFIGURATION ==================
-BOT_TOKEN = "9160628552:AAF_KeWOTVEpKO_QahajiecckgV10_ZXATI"
+BOT_TOKEN="9232710753:AAGnBOF1KOi1IrTKRWuVMkYebJaMMI3UvnA"
 DB_FILE = "/data/lobby.db"
 ADMIN_ID = "8633391285"
 WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
