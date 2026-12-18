@@ -46,7 +46,7 @@ TARGET_MSG_PER_SEC = 28.0    # Near Telegram max (~30/s), auto-scales down on Fl
 MIN_MSG_PER_SEC = 14.0       # Lowest speed floor during heavy FloodWait
 MAX_CONCURRENT_SENDS = 30    # Global max parallel HTTP requests to Telegram
 NUM_BROADCAST_WORKERS = 3    # Parallel broadcasts so active users never wait behind long queues
-ALBUM_COLLECT_DELAY = 0.35   # Instant album trigger (seconds)
+ALBUM_COLLECT_DELAY = 1.2    # Smart debounce: resets on each new video/photo in album
 MAP_RETENTION_HOURS = 12     # Auto-clean old reply mappings from DB every 30 min
 MAX_RAM_MAPPINGS = 80000     # Bounded RAM reply cache (~10 MB max)
 
@@ -56,7 +56,7 @@ LINK_PATTERN = re.compile(
 )
 
 session = AiohttpSession(limit=100)
-session.timeout = 12.0
+session.timeout = 30.0
 bot = Bot(token=BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 
@@ -137,6 +137,7 @@ QUEUE_SEQ = itertools.count()
 DB_MAP_QUEUE: asyncio.Queue = asyncio.Queue()
 
 ALBUMS = {}
+ALBUM_TASKS = {}
 REJECTED_ALBUMS = {}
 USER_LAST_MSG = {}
 USER_LAST_TEXT = {}        # {user_id: (normalized_text, timestamp)}
@@ -421,12 +422,10 @@ async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
     if not replied_msg_id:
         return {}
 
-    # 1. Instant RAM lookup
     b_id = RECENT_MSG_TO_BID.get((chat_id_str, replied_msg_id))
     if b_id and b_id in RECENT_BROADCASTS:
         return RECENT_BROADCASTS[b_id][1]
 
-    # 2. Fallback to SQLite (for messages sent before restart)
     async with DB.execute(
         "SELECT broadcast_id FROM message_map WHERE chat_id=? AND message_id=? ORDER BY id DESC LIMIT 1",
         (chat_id_str, replied_msg_id)
@@ -448,12 +447,10 @@ async def get_reply_map(chat_id_str: str, replied_msg_id: int) -> dict:
     return reply_map
 
 async def get_message_sender(chat_id_str: str, replied_msg_id: int):
-    # 1. Instant RAM lookup
     b_id = RECENT_MSG_TO_BID.get((chat_id_str, replied_msg_id))
     if b_id and b_id in RECENT_BROADCASTS:
         return RECENT_BROADCASTS[b_id][0]
 
-    # 2. Fallback to SQLite
     async with DB.execute(
         "SELECT sender_id FROM message_map WHERE chat_id=? AND message_id=? ORDER BY id DESC LIMIT 1",
         (chat_id_str, replied_msg_id)
@@ -576,6 +573,7 @@ async def safe_send(chat_id: int, func, token_cost: float = 1.0, reply_to_id: in
                 err_msg = str(e).lower()
                 if "chat not found" in err_msg or "user is deactivated" in err_msg:
                     return str(chat_id), None, True
+                logging.warning(f"BadRequest ({chat_id}): {e}")
                 return str(chat_id), None, False
             except Exception as e:
                 logging.error(f"Send Error ({chat_id}): {e}")
@@ -703,7 +701,12 @@ async def broadcast_album(
     admin_header: str,
     reply_to_msg_id: int = None
 ):
-    await asyncio.sleep(ALBUM_COLLECT_DELAY)
+    try:
+        await asyncio.sleep(ALBUM_COLLECT_DELAY)
+    except asyncio.CancelledError:
+        return
+
+    ALBUM_TASKS.pop(group_id, None)
     album_items = ALBUMS.pop(group_id, [])
     if not album_items:
         return
@@ -1171,7 +1174,7 @@ async def button_handler(call: CallbackQuery):
     await call.answer()
 
 # ================== MAIN LOBBY HANDLER ==================
-@dp.message(F.content_type.in_({"text", "photo", "video"}))
+@dp.message(F.content_type.in_({"text", "photo", "video", "animation"}))
 async def handle_media(message: Message):
     if message.chat.type != "private":
         return
@@ -1262,10 +1265,29 @@ async def handle_media(message: Message):
         )
         return
 
-    # --- 2. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
+    # --- 2. ANIMATION (SILENT MP4 / GIF) ---
+    if message.animation:
+        reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
+        raw_caption = html.escape((message.caption or "")[:900])
+        pub_caption = f"{public_header}\n{raw_caption}" if raw_caption else public_header
+        adm_caption = f"{admin_header}\n{raw_caption}" if raw_caption else admin_header
+        await enqueue_broadcast(
+            user_id_str,
+            bot.send_animation,
+            origin_msg_ids=[message.message_id],
+            reply_map=reply_map,
+            token_cost=1.0,
+            admin_kwargs={"animation": message.animation.file_id, "caption": adm_caption},
+            priority=0,
+            animation=message.animation.file_id,
+            caption=pub_caption
+        )
+        return
+
+    # --- 3. PHOTO / VIDEO / ALBUM (PRIORITY 0 - INSTANT) ---
     is_photo = message.photo is not None
     file_id = message.photo[-1].file_id if is_photo else message.video.file_id
-    raw_caption = html.escape(message.caption or "")
+    raw_caption = html.escape((message.caption or "")[:900])
 
     if not group_id:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
@@ -1299,7 +1321,6 @@ async def handle_media(message: Message):
     else:
         if group_id not in ALBUMS:
             ALBUMS[group_id] = []
-            asyncio.create_task(broadcast_album(group_id, user_id_str, public_header, admin_header, replied_msg_id))
 
         ALBUMS[group_id].append({
             "type": "photo" if is_photo else "video",
@@ -1307,6 +1328,14 @@ async def handle_media(message: Message):
             "caption": raw_caption,
             "message_id": message.message_id
         })
+
+        # Reset timer on every new item so all videos in the album are collected
+        old_task = ALBUM_TASKS.get(group_id)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        ALBUM_TASKS[group_id] = asyncio.create_task(
+            broadcast_album(group_id, user_id_str, public_header, admin_header, replied_msg_id)
+        )
 
 # ================== MAIN STARTUP (RAILWAY POLLING) ==================
 async def main():
