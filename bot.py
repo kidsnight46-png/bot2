@@ -38,9 +38,7 @@ WELCOME_IMAGE = "https://files.catbox.moe/z5a53h.jpg"
 
 NAME_EMOJIS = ["🦊", "🐯", "🐶", "🐼", "🦁", "🐰", "🦄", "🐉", "🦉", "🐙", "🦅", "🐺"]
 
-# ================== LIVE-FIRST RATE LIMIT SETTINGS ==================
-USER_COOLDOWN = 5.0          # Normal users: 1 message/album every 5 seconds
-VIP_COOLDOWN = 2.0           # VIP users: 1 message/album every 2 seconds
+# ================== LIVE-FIRST SETTINGS (NO USER COOLDOWN) ==================
 REPORT_COOLDOWN = 30.0       # 1 report every 30 seconds per user
 ACTIVE_WINDOW_MINUTES = 30   # Users active in last 30 min get Wave 1 (instant) delivery
 ACTIVE_WINDOW_SECONDS = ACTIVE_WINDOW_MINUTES * 60
@@ -48,7 +46,7 @@ TARGET_MSG_PER_SEC = 28.0    # Near Telegram max (~30/s), auto-scales down on Fl
 MIN_MSG_PER_SEC = 14.0       # Lowest speed floor during heavy FloodWait
 MAX_CONCURRENT_SENDS = 30    # Global max parallel HTTP requests to Telegram
 NUM_LIVE_WORKERS = 2         # Dedicated workers ONLY for currently active users (Wave 1)
-ALBUM_COLLECT_DELAY = 0.7    # Smart debounce: resets on each new video/photo in album
+ALBUM_COLLECT_DELAY = 0.35   # Fast album grouping delay
 MAP_RETENTION_HOURS = 12     # Auto-clean old reply mappings from DB every 30 min
 MAX_RAM_MAPPINGS = 80000     # Bounded RAM reply cache (~10 MB max)
 
@@ -139,16 +137,15 @@ RECENT_BROADCASTS = OrderedDict()  # {b_id: (sender_id, {chat_id: first_msg_id},
 RECENT_MSG_TO_BID = {}             # {(chat_id, msg_id): b_id}
 
 # Wave 1 (LIVE_QUEUE): Admin + users active in last 30 min (0 = Media, 1 = Text)
-LIVE_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=300)
+LIVE_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=2000)
 # Wave 2 (BG_QUEUE): Offline users + Admin /broadcast & /pin
-BG_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=500)
+BG_QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=3000)
 QUEUE_SEQ = itertools.count()
 DB_MAP_QUEUE: asyncio.Queue = asyncio.Queue()
 
 ALBUMS = {}
 ALBUM_TASKS = {}
 REJECTED_ALBUMS = {}
-USER_LAST_MSG = {}
 USER_LAST_TEXT = {}
 USER_LAST_REPORT = {}
 WAITING_ALIAS = set()
@@ -529,7 +526,7 @@ async def maintenance_worker():
                     await DB.execute("DELETE FROM message_map WHERE created_at < ?", (cutoff,))
                     await DB.commit()
 
-                for d, ttl in ((USER_LAST_MSG, 120), (USER_LAST_REPORT, 120), (REJECTED_ALBUMS, 60)):
+                for d, ttl in ((USER_LAST_REPORT, 120), (REJECTED_ALBUMS, 60)):
                     for k in [k for k, ts in d.items() if now - ts > ttl]:
                         d.pop(k, None)
                 for k in [k for k, (_, ts) in USER_LAST_TEXT.items() if now - ts > 120]:
@@ -555,18 +552,6 @@ def get_main_menu(is_muted: bool = False):
             mute_btn
         ]
     ])
-
-def check_user_cooldown(user_id_str: str, is_vip: bool) -> float:
-    if user_id_str == ADMIN_ID:
-        return 0.0
-    limit = VIP_COOLDOWN if is_vip else USER_COOLDOWN
-    now = time.time()
-    last = USER_LAST_MSG.get(user_id_str, 0.0)
-    remaining = limit - (now - last)
-    if remaining > 0:
-        return remaining
-    USER_LAST_MSG[user_id_str] = now
-    return 0.0
 
 # ================== TWO-WAVE LIVE-FIRST BROADCASTER ==================
 async def safe_send(chat_id: int, func, token_cost: float = 1.0, is_live: bool = True, reply_to_id: int = None, **kwargs):
@@ -1289,10 +1274,6 @@ async def handle_media(message: Message):
             reply_markup=unmute_kb
         )
 
-    # --- QUEUE OVERLOAD PROTECTION ---
-    if LIVE_QUEUE.full() and user_id_str != ADMIN_ID:
-        return await message.reply("⏳ Lobby abhi bohot busy hai, 5 second baad dobara bhejein.")
-
     # --- LINK & SPAM FILTER (NON-ADMIN) ---
     group_id = message.media_group_id
     now = time.time()
@@ -1309,15 +1290,7 @@ async def handle_media(message: Message):
     if message.text and is_duplicate_spam(user_id_str, message.text):
         return await message.reply("⚠️ Same message bar bar na bhejein (spam filter).")
 
-    # --- PER-USER COOLDOWN CHECK (ALLOWS MULTI-ITEM ALBUMS) ---
-    if not (group_id and group_id in ALBUMS):
-        wait_sec = check_user_cooldown(user_id_str, user["vip"])
-        if wait_sec > 0:
-            if group_id:
-                REJECTED_ALBUMS[group_id] = now
-            return await message.reply(f"⏳ Slow down! Please wait <b>{wait_sec:.1f}s</b> before sending again.")
-
-    # --- NORMAL LOBBY FLOW ---
+    # --- NORMAL LOBBY FLOW (INSTANT, NO COOLDOWN) ---
     touch_user_activity(user_id_str, increment=1)
     public_header = format_header(user["alias"], user["vip"])
     admin_header = format_header(user["alias"], user["vip"], user_id_str)
